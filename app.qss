@@ -19,7 +19,7 @@ QPushButton
 
 QPushButton:hover
 {
-	color: #24f8fc;
+	color: #b59b0c;
 	border: 1px solid #444;
 }
 
@@ -67,7 +67,7 @@ QTabBar::tab
 QTabBar::tab:selected 
 {
 	border: 1px solid #444;
-	border-right: 2px solid #24f8fc;
+	border-right: 2px solid #b59b0c;
 }
 
 QTabBar::tab:!selected:hover 
