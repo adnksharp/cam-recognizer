@@ -1,3 +1,4 @@
+import re
 import sys
 import time
 import requests
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSpacerItem,
+    QTabBar,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -44,10 +46,20 @@ class ClickableVideoLabel(QLabel):
 
 class ColorTabWidget(QWidget):
     rule_submitted = Signal(str, str, list, list)
+    rule_deleted = Signal(str)
 
-    def __init__(self, index: int, parent=None):
+    def __init__(
+        self,
+        key: str,
+        name: str = "",
+        min_vals: list[int] | None = None,
+        max_vals: list[int] | None = None,
+        locked: bool = False,
+        parent=None,
+    ):
         super().__init__(parent)
-        self.key = f"COL{index}"
+        self.key = key
+        self.is_registered = False
         self.setObjectName(self.key)
 
         layout = QVBoxLayout(self)
@@ -55,17 +67,25 @@ class ColorTabWidget(QWidget):
         self.label_name = QLabel("Nombre:")
         self.lineEdit_name = QLineEdit(self)
         self.lineEdit_name.setPlaceholderText(self.key)
+        if name:
+            self.lineEdit_name.setText(name)
 
         self.label_min = QLabel("Mínimo:")
         self.lineEdit_min = QLineEdit(self)
         self.lineEdit_min.setPlaceholderText("0, 0, 0")
+        if min_vals is not None:
+            self.lineEdit_min.setText(", ".join(str(v) for v in min_vals))
 
         self.label_max = QLabel("Máximo:")
         self.lineEdit_max = QLineEdit(self)
         self.lineEdit_max.setPlaceholderText("180, 255, 255")
+        if max_vals is not None:
+            self.lineEdit_max.setText(", ".join(str(v) for v in max_vals))
 
-        self.add_button = QPushButton("Agregar", self)
-        self.add_button.clicked.connect(self._on_add_clicked)
+        spacer = QSpacerItem(20, 40, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
+
+        self.action_button = QPushButton("Agregar", self)
+        self.action_button.clicked.connect(self._on_button_clicked)
 
         row_name = QHBoxLayout()
         row_name.addWidget(self.label_name)
@@ -82,7 +102,17 @@ class ColorTabWidget(QWidget):
         layout.addLayout(row_name)
         layout.addLayout(row_min)
         layout.addLayout(row_max)
-        layout.addWidget(self.add_button)
+        layout.addWidget(self.action_button)
+        layout.addItem(spacer)
+
+        self.set_locked(locked)
+
+    def set_locked(self, locked: bool) -> None:
+        self.is_registered = locked
+        self.lineEdit_name.setEnabled(not locked)
+        self.lineEdit_min.setEnabled(not locked)
+        self.lineEdit_max.setEnabled(not locked)
+        self.action_button.setText("Eliminar" if locked else "Agregar")
 
     def _parse_triplet(self, text: str, default: list[int]) -> list[int]:
         parts = [p.strip() for p in text.split(",") if p.strip()]
@@ -93,7 +123,11 @@ class ColorTabWidget(QWidget):
         except ValueError:
             return default
 
-    def _on_add_clicked(self) -> None:
+    def _on_button_clicked(self) -> None:
+        if self.is_registered:
+            self.rule_deleted.emit(self.key)
+            return
+
         name = self.lineEdit_name.text().strip() or self.key
         min_vals = self._parse_triplet(self.lineEdit_min.text(), [0, 0, 0])
         max_vals = self._parse_triplet(self.lineEdit_max.text(), [180, 255, 255])
@@ -173,7 +207,6 @@ class CameraViewer(QWidget):
         self.info_label = QLabel("Estado: Conectado a espera de datos...")
         self.info_label.setObjectName("info_label")
         self.info_label.setWordWrap(True)
-        self.info_label.setMaximumWidth(350)
 
         line1 = QFrame()
         line1.setGeometry(QRect(200, 300, 110, 3))
@@ -187,18 +220,15 @@ class CameraViewer(QWidget):
 
         self.label_title_1 = QLabel("COLOR")
         self.tabWidget = QTabWidget()
-        sizePolicy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.tabWidget.setSizePolicy(sizePolicy)
         self.tabWidget.setTabsClosable(True)
+        self.tabWidget.setTabPosition(QTabWidget.TabPosition.West)
 
-        first_tab = self._create_color_tab()
-        self.tabWidget.addTab(first_tab, first_tab.key)
-        self.tabWidget.addTab(QWidget(), "+")
+        self._init_tabs_from_server()
+
         self.tabWidget.currentChanged.connect(self.on_tab_changed)
+        self.tabWidget.tabCloseRequested.connect(self.on_tab_close_requested)
 
-        spacer = QSpacerItem(20, 40, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
-
-        self.label_scan = QLabel("Escaneo:\n0 elementos")
+        self.label_scan = QLabel("Escaneo: 0 elementos")
         self.label_scan.setObjectName("label_scan")
 
         layout_1 = QVBoxLayout()
@@ -207,7 +237,6 @@ class CameraViewer(QWidget):
         layout_1.addWidget(self.label_title_1)
         layout_1.addWidget(self.tabWidget)
         layout_1.addWidget(line2)
-        layout_1.addItem(spacer)
         layout_1.addWidget(self.label_scan)
 
         self.video_label = ClickableVideoLabel("Sin señal de video")
@@ -228,11 +257,81 @@ class CameraViewer(QWidget):
         self.subscriber.connection_error.connect(self.on_connection_error)
         self.subscriber.start()
 
-    def _create_color_tab(self) -> ColorTabWidget:
-        widget = ColorTabWidget(self.tab_counter, self)
+    def _create_color_tab(
+        self,
+        key: str | None = None,
+        name: str = "",
+        min_vals: list[int] | None = None,
+        max_vals: list[int] | None = None,
+        locked: bool = False,
+    ) -> ColorTabWidget:
+        if key is None:
+            key = f"COL{self.tab_counter}"
+            self.tab_counter += 1
+        else:
+            match = re.search(r"(\d+)$", key)
+            if match:
+                self.tab_counter = max(self.tab_counter, int(match.group(1)) + 1)
+
+        widget = ColorTabWidget(
+            key=key,
+            name=name,
+            min_vals=min_vals,
+            max_vals=max_vals,
+            locked=locked,
+            parent=self,
+        )
         widget.rule_submitted.connect(self.send_color_rule)
-        self.tab_counter += 1
+        widget.rule_deleted.connect(self.delete_color_rule_from_button)
         return widget
+
+    def _hide_plus_close_button(self) -> None:
+        plus_index = self.tabWidget.count() - 1
+        tab_bar = self.tabWidget.tabBar()
+        tab_bar.setTabButton(plus_index, QTabBar.ButtonPosition.RightSide, None)
+        tab_bar.setTabButton(plus_index, QTabBar.ButtonPosition.LeftSide, None)
+
+    def _init_tabs_from_server(self) -> None:
+        existing_rules = {}
+        try:
+            resp = requests.get(f"{self.api_url}/recognizer/colors", timeout=1.0)
+            if resp.status_code == 200:
+                existing_rules = resp.json()
+        except requests.RequestException:
+            pass
+
+        if existing_rules:
+            for key, rule in existing_rules.items():
+                title = rule.get("name", key)
+                tab = self._create_color_tab(
+                    key=key,
+                    name=title,
+                    min_vals=rule.get("min", [0, 0, 0]),
+                    max_vals=rule.get("max", [180, 255, 255]),
+                    locked=True,
+                )
+                self.tabWidget.addTab(tab, title)
+        else:
+            first_tab = self._create_color_tab()
+            self.tabWidget.addTab(first_tab, first_tab.key)
+
+        self.tabWidget.addTab(QWidget(), "+")
+        self._hide_plus_close_button()
+
+    def _find_tab_by_key(self, key: str) -> tuple[int, ColorTabWidget | None]:
+        for i in range(self.tabWidget.count() - 1):
+            widget = self.tabWidget.widget(i)
+            if isinstance(widget, ColorTabWidget) and widget.key == key:
+                return i, widget
+        return -1, None
+
+    def _request_delete_rule(self, key: str) -> bool:
+        try:
+            resp = requests.delete(f"{self.api_url}/recognizer/colors/{key}", timeout=1.0)
+            return resp.status_code == 200
+        except requests.RequestException as exc:
+            self.info_label.setText(f"Error al eliminar regla: {exc}")
+            return False
 
     def on_tab_changed(self, index: int) -> None:
         plus_index = self.tabWidget.count() - 1
@@ -241,20 +340,52 @@ class CameraViewer(QWidget):
             new_tab = self._create_color_tab()
             self.tabWidget.insertTab(plus_index, new_tab, new_tab.key)
             self.tabWidget.setCurrentIndex(plus_index)
+            self._hide_plus_close_button()
             self.tabWidget.blockSignals(False)
 
-    def send_color_rule(self, key: str, name: str, min_vals: list[int], max_vals: list[int]) -> None:
-        for i in range(self.tabWidget.count() - 1):
-            widget = self.tabWidget.widget(i)
-            if isinstance(widget, ColorTabWidget) and widget.key == key:
-                self.tabWidget.setTabText(i, name)
-                break
+    def on_tab_close_requested(self, index: int) -> None:
+        plus_index = self.tabWidget.count() - 1
+        if index == plus_index:
+            return
 
+        widget = self.tabWidget.widget(index)
+        if isinstance(widget, ColorTabWidget) and widget.is_registered:
+            if not self._request_delete_rule(widget.key):
+                return
+
+        self.tabWidget.blockSignals(True)
+        self.tabWidget.removeTab(index)
+        if widget is not None:
+            widget.deleteLater()
+
+        if self.tabWidget.count() == 1:
+            fallback = self._create_color_tab()
+            self.tabWidget.insertTab(0, fallback, fallback.key)
+
+        new_plus_index = self.tabWidget.count() - 1
+        self.tabWidget.setCurrentIndex(min(index, new_plus_index - 1))
+        self._hide_plus_close_button()
+        self.tabWidget.blockSignals(False)
+
+    def send_color_rule(self, key: str, name: str, min_vals: list[int], max_vals: list[int]) -> None:
         payload = {"key": key, "name": name, "min": min_vals, "max": max_vals}
         try:
-            requests.post(f"{self.api_url}/recognizer/colors", json=payload, timeout=1.0)
+            resp = requests.post(f"{self.api_url}/recognizer/colors", json=payload, timeout=1.0)
+            if resp.status_code == 200:
+                idx, widget = self._find_tab_by_key(key)
+                if widget is not None:
+                    widget.set_locked(True)
+                    self.tabWidget.setTabText(idx, name)
         except requests.RequestException as exc:
             self.info_label.setText(f"Error al enviar regla: {exc}")
+
+    def delete_color_rule_from_button(self, key: str) -> None:
+        if not self._request_delete_rule(key):
+            return
+        idx, widget = self._find_tab_by_key(key)
+        if widget is not None:
+            widget.set_locked(False)
+            self.tabWidget.setTabText(idx, key)
 
     def cycle_video_source(self) -> None:
         self.view_index = (self.view_index + 1) % len(VIEW_ENDPOINTS)
@@ -272,7 +403,7 @@ class CameraViewer(QWidget):
         total = meta.get("total", 0)
         counts = meta.get("counts", {})
         details = ", ".join(f"{k}: {v}" for k, v in counts.items())
-        summary = f"Escaneo:\n{total} elementos"
+        summary = f"Escaneo: {total} elementos"
         if details:
             summary += f"\n({details})"
         self.label_scan.setText(summary)
@@ -304,5 +435,7 @@ class CameraViewer(QWidget):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     viewer = CameraViewer()
+    with open("app.qss", "r") as f:
+        app.setStyleSheet(f.read())
     viewer.show()
     sys.exit(app.exec())

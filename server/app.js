@@ -89,6 +89,14 @@ app.post('/recognizer/colors', (req, res) => {
 	res.status(200).json({ message: 'Regla actualizada', colors: COLOR_RULES })
 })
 
+app.delete('/recognizer/colors/:key', (req, res) => {
+	const { key } = req.params
+	if (Object.prototype.hasOwnProperty.call(COLOR_RULES, key)) {
+		delete COLOR_RULES[key]
+	}
+	res.status(200).json({ message: 'Regla eliminada', colors: COLOR_RULES })
+})
+
 app.get('/meta', (req, res) => {
 	res.status(200).json(META)
 })

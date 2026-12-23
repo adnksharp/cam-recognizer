@@ -1,0 +1,77 @@
+QWidget
+{
+	background: #000;
+	border: 0;
+}
+
+QLabel
+{
+	color: #a4a8ac;
+}
+
+QPushButton
+{
+	margin: 2px;
+	padding: 5px;
+	background: #000;
+	border: 1px solid #222;
+}
+
+QPushButton:hover
+{
+	color: #24f8fc;
+	border: 1px solid #444;
+}
+
+QPushButton:pressed
+{
+	background: #141416;
+	border: 1px solid #141416;
+}
+
+QTextEdit:active,
+QLineEdit:active
+{
+	color: #fff;
+    placeholder-text-color: #888;
+	border-bottom: 1px solid #444;
+}
+
+QWidget:disabled,
+QWidget:disabled
+{
+    color: #888;
+	border-bottom: 1px solid #000000;
+}
+
+QTabWidget::pane
+{
+	border: 1px solid #222;
+	border-radius: 0;
+}
+
+QTabWidget::tab-bar
+{
+	left: 0;
+    top: 0;
+	border: none;
+}
+
+QTabBar::tab
+{
+	padding: 15px 5px;
+	border: 1px solid #000;
+	margin: 0;
+}
+
+QTabBar::tab:selected 
+{
+	border: 1px solid #444;
+	border-right: 2px solid #24f8fc;
+}
+
+QTabBar::tab:!selected:hover 
+{
+	border: 1px solid #222;
+	border-right: 2px solid #222;
+}
