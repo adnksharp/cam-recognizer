@@ -9,6 +9,12 @@ QLabel
 	color: #a4a8ac;
 }
 
+QFrame#line
+{
+	background: #222;
+	border: 1px solid #000;
+}
+
 QPushButton
 {
 	margin: 2px;
