@@ -5,7 +5,7 @@ Reconocimiento de objetos usando OpenCV, PySide6, express y PostgreSQL.
 ![preview](preview.png)
 
 ```mermaid
-flowchart LR
+flowchart TB
     DEV["Cámara (/dev/video0 - 4)"]
 
     subgraph CAM["mod/cam.py (CameraMonitor)"]
