@@ -7,7 +7,45 @@ import numpy as np
 import requests
 
 
-def extract_reference_contour(image_bytes: bytes) -> np.ndarray | None:
+def compute_shape_signature(
+    binary_mask: np.ndarray, outer_contour: np.ndarray
+) -> dict | None:
+    outer_area = float(cv2.contourArea(outer_contour))
+    if outer_area <= 0:
+        return None
+
+    _, _, w, h = cv2.boundingRect(outer_contour)
+    if w == 0 or h == 0:
+        return None
+
+    extent = outer_area / float(w * h)
+    hull = cv2.convexHull(outer_contour)
+    hull_area = float(cv2.contourArea(hull))
+    solidity = outer_area / hull_area if hull_area > 0 else 0.0
+
+    filled_outer = np.zeros_like(binary_mask)
+    cv2.drawContours(filled_outer, [outer_contour], -1, 255, thickness=cv2.FILLED)
+
+    fg_inside = cv2.bitwise_and(binary_mask, filled_outer)
+    fill_ratio = cv2.countNonZero(fg_inside) / outer_area
+
+    holes_mask = cv2.bitwise_and(cv2.bitwise_not(binary_mask), filled_outer)
+    hole_contours, _ = cv2.findContours(
+        holes_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    min_hole_area = outer_area * 0.0025
+    valid_holes = [c for c in hole_contours if cv2.contourArea(c) >= min_hole_area]
+
+    return {
+        "contour": outer_contour,
+        "extent": extent,
+        "solidity": solidity,
+        "fill_ratio": fill_ratio,
+        "hole_count": len(valid_holes),
+    }
+
+
+def extract_reference_signature(image_bytes: bytes) -> dict | None:
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
     if img is None:
@@ -19,14 +57,15 @@ def extract_reference_contour(image_bytes: bytes) -> np.ndarray | None:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         _, mask = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY_INV)
 
-    kernel = np.ones((7, 7), np.uint8)
+    kernel = np.ones((3, 3), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
 
-    return max(contours, key=cv2.contourArea)
+    main_contour = max(contours, key=cv2.contourArea)
+    return compute_shape_signature(mask, main_contour)
 
 
 def color_from_hue(hsv_min: list[int], hsv_max: list[int]) -> tuple[int, int, int]:
@@ -42,8 +81,7 @@ class ColorRecognizerService:
         self.jpeg_quality = jpeg_quality
         self._objects_cache: dict[str, dict] = {}
         self._colors_cache: dict = {}
-        self._close_kernel = np.ones((9, 9), np.uint8)
-        self._kernel = np.ones((5, 5), np.uint8)
+        self._clean_kernel = np.ones((3, 3), np.uint8)
         self._running = True
         self._session = requests.Session()
         self._last_rules_fetch = 0.0
@@ -89,12 +127,10 @@ class ColorRecognizerService:
                             f"{self.api_url}/recognizer/objects/{key}/image", timeout=1.0
                         )
                         if img_resp.status_code == 200 and img_resp.content:
-                            contour = extract_reference_contour(img_resp.content)
-                            if contour is not None:
-                                self._objects_cache[key] = {
-                                    "name": info.get("name", key),
-                                    "contour": contour,
-                                }
+                            signature = extract_reference_signature(img_resp.content)
+                            if signature is not None:
+                                signature["name"] = info.get("name", key)
+                                self._objects_cache[key] = signature
                     else:
                         self._objects_cache[key]["name"] = info.get("name", key)
 
@@ -103,16 +139,40 @@ class ColorRecognizerService:
             pass
 
     def match_object_shape(
-        self, contour: np.ndarray, max_distance: float = 0.15
+        self, mask: np.ndarray, contour: np.ndarray
     ) -> str | None:
-        best_name = None
-        best_score = max_distance
+        candidate = compute_shape_signature(mask, contour)
+        if candidate is None:
+            return None
 
-        for entry in self._objects_cache.values():
-            score = cv2.matchShapes(entry["contour"], contour, cv2.CONTOURS_MATCH_I1, 0.0)
-            if score < best_score:
-                best_score = score
-                best_name = entry["name"]
+        best_name = None
+        best_score = 0.08
+
+        for tpl in self._objects_cache.values():
+            shape_dist = cv2.matchShapes(
+                tpl["contour"], candidate["contour"], cv2.CONTOURS_MATCH_I1, 0.0
+            )
+            if shape_dist >= best_score:
+                continue
+
+            if abs(candidate["extent"] - tpl["extent"]) > 0.13:
+                continue
+
+            if abs(candidate["solidity"] - tpl["solidity"]) > 0.13:
+                continue
+
+            if abs(candidate["fill_ratio"] - tpl["fill_ratio"]) > 0.18:
+                continue
+
+            tpl_holes = tpl["hole_count"]
+            cand_holes = candidate["hole_count"]
+            if tpl_holes == 0 and cand_holes > 1:
+                continue
+            if tpl_holes > 0 and cand_holes < max(2, int(tpl_holes * 0.30)):
+                continue
+
+            best_score = shape_dist
+            best_name = tpl["name"]
 
         return best_name
 
@@ -132,19 +192,20 @@ class ColorRecognizerService:
             box_color = color_from_hue(lower.tolist(), upper.tolist())
 
             mask = cv2.inRange(hsv, lower, upper)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._close_kernel)
-            mask = cv2.dilate(mask, self._kernel)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._clean_kernel)
 
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contours, _ = cv2.findContours(
+                mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
             valid_mask = np.zeros_like(mask)
 
             for contour in contours:
                 area = cv2.contourArea(contour)
-                if area <= 400:
+                if area <= 500:
                     continue
 
                 if has_object_templates:
-                    matched_object = self.match_object_shape(contour)
+                    matched_object = self.match_object_shape(mask, contour)
                     if matched_object is None:
                         continue
                     tag = f"{matched_object} {label}"
@@ -178,7 +239,6 @@ class ColorRecognizerService:
                     }
                 )
 
-            # Resalta en color original únicamente los objetos validados sobre el fondo gris
             composite = np.where(valid_mask[:, :, None] > 0, frame, composite)
 
         self._post_image("/camera/gray", gray)
