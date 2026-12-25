@@ -86,6 +86,15 @@ class ColorRecognizerService:
         self._session = requests.Session()
         self._last_rules_fetch = 0.0
 
+        self.use_cuda = cv2.cuda.getCudaEnabledDeviceCount() > 0
+        if self.use_cuda:
+            cv2.cuda.setDevice(0)
+            self._gpu_frame = cv2.cuda_GpuMat()
+            self._gpu_hsv = None
+            self._gpu_close_filter = cv2.cuda.createMorphologyFilter(
+                cv2.MORPH_CLOSE, cv2.CV_8UC1, self._clean_kernel
+            )
+
     def _encode_jpeg(self, image: np.ndarray) -> bytes:
         params = [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality]
         ok, buf = cv2.imencode(".jpg", image, params)
@@ -176,9 +185,35 @@ class ColorRecognizerService:
 
         return best_name
 
+    def _extract_color_mask(
+        self, hsv_cpu: np.ndarray, lower: list[int], upper: list[int]
+    ) -> np.ndarray:
+        if self.use_cuda and self._gpu_hsv is not None:
+            lower_tuple = (int(lower[0]), int(lower[1]), int(lower[2]))
+            upper_tuple = (int(upper[0]), int(upper[1]), int(upper[2]))
+            gpu_mask = cv2.cuda.inRange(self._gpu_hsv, lower_tuple, upper_tuple)
+            gpu_mask = self._gpu_close_filter.apply(gpu_mask)
+            return gpu_mask.download()
+
+        lower_arr = np.array(lower, dtype=np.uint8)
+        upper_arr = np.array(upper, dtype=np.uint8)
+        mask = cv2.inRange(hsv_cpu, lower_arr, upper_arr)
+        return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._clean_kernel)
+
     def process_frame(self, frame: np.ndarray) -> None:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        if frame is None or frame.size == 0:
+            return
+
+        if self.use_cuda:
+            self._gpu_frame.upload(frame)
+            gpu_gray = cv2.cuda.cvtColor(self._gpu_frame, cv2.COLOR_BGR2GRAY)
+            self._gpu_hsv = cv2.cuda.cvtColor(self._gpu_frame, cv2.COLOR_BGR2HSV)
+            gray = gpu_gray.download()
+            hsv = self._gpu_hsv.download()
+        else:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
         composite = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
         counts: dict[str, int] = {}
@@ -187,12 +222,11 @@ class ColorRecognizerService:
 
         for key, rule in self._colors_cache.items():
             label = rule.get("name", key)
-            lower = np.array(rule.get("min", [0, 0, 0]), dtype=np.uint8)
-            upper = np.array(rule.get("max", [180, 255, 255]), dtype=np.uint8)
-            box_color = color_from_hue(lower.tolist(), upper.tolist())
+            lower = rule.get("min", [0, 0, 0])
+            upper = rule.get("max", [180, 255, 255])
+            box_color = color_from_hue(lower, upper)
 
-            mask = cv2.inRange(hsv, lower, upper)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._clean_kernel)
+            mask = self._extract_color_mask(hsv, lower, upper)
 
             contours, _ = cv2.findContours(
                 mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
